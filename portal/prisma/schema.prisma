@@ -5,6 +5,13 @@
 // - User: either an OWNER (freelancer) or a CLIENT contact. Client contacts link
 //   to exactly one Client record, which scopes every project/file/invoice they can see.
 // - Passwords are stored only as Argon2id hashes (never plaintext or reversible).
+//
+// Marketplace model (see src/server/entitlements/POLICY.md):
+// - Asset: a sellable file. `s3Key` is private and never exposed to buyers.
+// - Order / OrderItem: a buyer's purchase. Entitlements are only granted for
+//   PAID orders, exactly one per eligible OrderItem.
+// - Entitlement: the buyer's right to download an asset. Revoked on refund/dispute.
+// - DownloadEvent: audit trail of every issued (or denied) download URL.
 
 generator client {
   provider = "prisma-client-js"
@@ -48,11 +55,114 @@ model User {
   workspaceId String?
   workspace   Workspace? @relation(fields: [workspaceId], references: [id])
   clientId    String?    @unique
-  client      Client?    @relation(fields: [clientId], references: [id])
+  client      Client?     @relation(fields: [clientId], references: [id])
+
+  orders       Order[]
+  entitlements Entitlement[]
 
   @@index([workspaceId])
   @@index([clientId])
 }
+
+// ---------------------------------------------------------------------------
+// Marketplace: catalog, orders, entitlements, downloads
+// ---------------------------------------------------------------------------
+
+model Asset {
+  id        String   @id @default(cuid())
+  title     String
+  fileName  String // Public display filename (no bucket/prefix info).
+  s3Key     String   @unique // Private object key. NEVER sent to the browser.
+  sizeBytes Int      @default(0)
+  available Boolean  @default(true) // Set false when the object is deleted.
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItems   OrderItem[]
+  entitlements Entitlement[]
+
+  @@index([available])
+}
+
+enum OrderStatus {
+  PENDING // Created but not yet verified as paid.
+  PAID // Payment verified; entitlements may be granted.
+  REFUNDED // Refunded after payment; entitlements revoked.
+  DISPUTED // Chargeback/dispute; entitlements revoked.
+}
+
+model Order {
+  id        String      @id @default(cuid())
+  buyerId   String
+  status    OrderStatus @default(PENDING)
+  totalCents Int        @default(0)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  paidAt    DateTime?
+
+  buyer      User        @relation(fields: [buyerId], references: [id])
+  orderItems OrderItem[]
+
+  @@index([buyerId, status])
+}
+
+model OrderItem {
+  id          String  @id @default(cuid())
+  orderId     String
+  assetId     String
+  eligible    Boolean @default(true) // Items that grant a download entitlement.
+  createdAt   DateTime @default(now())
+
+  order       Order         @relation(fields: [orderId], references: [id])
+  asset       Asset         @relation(fields: [assetId], references: [id])
+  entitlement Entitlement?
+
+  @@unique([orderId, assetId])
+  @@index([orderId])
+}
+
+enum EntitlementStatus {
+  ACTIVE // Buyer may download while the order is PAID and the asset exists.
+  REVOKED // Refund/dispute; future downloads denied.
+}
+
+model Entitlement {
+  id          String           @id @default(cuid())
+  userId       String
+  orderItemId  String          @unique // Exactly one entitlement per order item.
+  assetId      String
+  status      EntitlementStatus @default(ACTIVE)
+  grantedAt    DateTime         @default(now())
+  revokedAt    DateTime?
+
+  user         User            @relation(fields: [userId], references: [id])
+  orderItem    OrderItem       @relation(fields: [orderItemId], references: [id])
+  asset        Asset           @relation(fields: [assetId], references: [id])
+  downloadEvents DownloadEvent[]
+
+  @@index([userId, status])
+  @@index([assetId])
+}
+
+model DownloadEvent {
+  id            String   @id @default(cuid())
+  entitlementId String
+  userId        String
+  allowed       Boolean // Whether a download URL was actually issued.
+  reason        String? // Audit reason when denied (never shown to the buyer).
+  downloadedAt  DateTime @default(now())
+  ipAddress     String?
+  userAgent     String?
+
+  entitlement Entitlement @relation(fields: [entitlementId], references: [id])
+
+  @@index([entitlementId, downloadedAt])
+  @@index([userId, downloadedAt])
+}
+
+// ---------------------------------------------------------------------------
+// Portal models (pre-existing)
+// ---------------------------------------------------------------------------
 
 model Client {
   id         String   @id @default(cuid())
@@ -60,8 +170,7 @@ model Client {
   email      String
   workspaceId String
   workspace  Workspace @relation(fields: [workspaceId], references: [id])
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  createdAt   DateTime @default(now())
 
   user      User?     // Optional contact account; created via owner invitation.
   projects  Project[]
@@ -77,7 +186,6 @@ model Project {
   workspaceId String
   clientId    String
   createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
 
   workspace Workspace     @relation(fields: [workspaceId], references: [id])
   client    Client        @relation(fields: [clientId], references: [id])
@@ -106,8 +214,8 @@ model Invoice {
   dueDate    DateTime?
   workspaceId String
   clientId   String
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
 
   workspace Workspace @relation(fields: [workspaceId], references: [id])
   client    Client    @relation(fields: [clientId], references: [id])
